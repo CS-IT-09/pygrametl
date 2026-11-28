@@ -1086,6 +1086,8 @@ class SlowlyChangingDimension(Dimension):
         # else cachesize == 0 and we do not create any caches
         self.__cachesize = cachesize
         self.__prefill = cachesize and prefill  # no prefilling if no caching
+        # Lookup values that the last prefetch() found no member for
+        self.__absent = set()
 
         # Check that versionatt, fromatt and toatt are also declared as
         # attributes
@@ -1100,6 +1102,15 @@ class SlowlyChangingDimension(Dimension):
             self.keylookupsql += " NULLS FIRST"
         elif self.orderingatt == self.fromatt:
             self.keylookupsql += " NULLS LAST"
+
+        # The same, but for all attributes of the newest version. This gives
+        # "SELECT key, att1, att2, ... FROM name WHERE lookupval1 = ... ORDER
+        # BY ..." and is used by prefetch()
+        self.newestrowlookupsql = (
+            "SELECT "
+            + ", ".join(self.quotelist(self.all))
+            + self.keylookupsql[len("SELECT " + self.quote(key)):]
+        )
 
         # Now create SQL for looking up the key with a local sort
         # This gives "SELECT key, version FROM name WHERE
@@ -1226,6 +1237,11 @@ class SlowlyChangingDimension(Dimension):
             # Everything is cached. We don't have to look in the DB
             return self._before_lookup(row, namemapping)
         else:
+            if self.__absent and self._before_lookup(row, namemapping) is None:
+                # prefetch() may already know that there is no member
+                namesinrow = [(namemapping.get(a) or a) for a in self.lookupatts]
+                if tuple([row[n] for n in namesinrow]) in self.__absent:
+                    return None
             # Something is not cached so we have to use the classical lookup.
             # Note that __init__ updated self.keylookupsql to use ORDER BY ...
             if self.useorderby:
@@ -1425,6 +1441,59 @@ class SlowlyChangingDimension(Dimension):
             namesinrow = [(namemapping.get(a) or a) for a in self.lookupatts]
             searchtuple = tuple([row[n] for n in namesinrow])
             self.keycache[searchtuple] = resultkey
+            # Also called after an insert: the member now exists
+            self.__absent.discard(searchtuple)
+
+    def prefetch(self, rows, namemapping={}):
+        """Look up the newest versions of the members in rows in one batch.
+
+        The versions that are not cached are fetched with one query each, but
+        all the queries are sent together (in pipeline mode, if the target
+        connection supports it), and the results are put in the caches. A
+        following lookup() or scdensure() for one of the rows then does not
+        have to wait for the database. Members that do not exist are also
+        remembered until the next call of prefetch().
+
+        Does nothing if no caching is used, if everything is cached anyway
+        (prefill with a cache that is not full), or if the target connection
+        has no fetchfirstmany method (e.g., a shared connection).
+        For the prefetched versions to stay cached, rows should hold fewer
+        members than cachesize.
+
+        Arguments:
+
+        - rows: a sequence of dicts which must contain the lookup attributes.
+        - namemapping: an optional namemapping (see module's documentation).
+        """
+        self.__absent.clear()
+        fetchfirstmany = getattr(self.targetconnection, "fetchfirstmany", None)
+        if not self.__cachesize or fetchfirstmany is None:
+            return
+        if self.__prefill and (
+            self.__cachesize < 0 or len(self.keycache) < self.__cachesize
+        ):
+            return  # lookup() does not use the database anyway
+
+        namesinrow = [(namemapping.get(a) or a) for a in self.lookupatts]
+        missing = {}  # lookup values -> arguments for the query
+        for row in rows:
+            searchtuple = tuple([row[n] for n in namesinrow])
+            if searchtuple in missing:
+                continue
+            # scdensure() needs both the key and the full row of the version
+            keyvalue = self.keycache.get(searchtuple)
+            if keyvalue is None or keyvalue not in self.rowcache:
+                missing[searchtuple] = dict(zip(self.lookupatts, searchtuple))
+        if not missing:
+            return
+
+        results = fetchfirstmany(self.newestrowlookupsql, list(missing.values()))
+        for searchtuple, rawrow in zip(missing, results):
+            if rawrow is None:
+                self.__absent.add(searchtuple)
+            else:
+                self.keycache[searchtuple] = rawrow[0]
+                self.rowcache[rawrow[0]] = tuple(rawrow)
 
     def _before_getbykey(self, keyvalue):
         if self.__cachesize:

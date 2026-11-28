@@ -818,6 +818,56 @@ class ConnectionWrapper(object):
             self.__queued = 0
             context.__exit__(None, None, None)
 
+    def fetchfirstmany(self, stmt, argumentslist, namemapping=None,
+                       translate=True):
+        """Execute a query once for each set of arguments and return a list
+        with the first row of each result as a tuple (None if a result is
+        empty), in the same order as argumentslist.
+
+        If the connection has pipeline mode (e.g., psycopg 3), all the queries
+        are sent before any answer is waited for, so the whole list costs
+        about one round trip. Otherwise, the queries are executed one by one.
+        Statements waiting in pipeline mode are completed first, so the
+        queries see all earlier changes.
+
+        Arguments:
+
+        - stmt: the query to execute
+        - argumentslist: a sequence of mappings with the arguments
+        - namemapping: a mapping of names used for all argument mappings
+          (see execute)
+        - translate: decides if translation from 'pyformat' to the
+          undlying connection's format should take place. Default: True
+        """
+        self.pausepipeline()
+        statements = []
+        for arguments in argumentslist:
+            if namemapping and arguments:
+                arguments = copy(arguments, **namemapping)
+            if self.__translate and translate:
+                statements.append(self.__translate(stmt, arguments))
+            else:
+                statements.append((stmt, arguments))
+
+        if not hasattr(self.__connection, "pipeline"):
+            results = []
+            for (query, arguments) in statements:
+                self.__cursor.execute(query, arguments)
+                results.append(self.__cursor.fetchone())
+            return results
+
+        # Each query needs its own cursor to keep its result until it is read
+        cursors = []
+        with self.__connection.pipeline():
+            for (query, arguments) in statements:
+                cursor = self.__connection.cursor()
+                cursor.execute(query, arguments)
+                cursors.append(cursor)
+        results = [cursor.fetchone() for cursor in cursors]
+        for cursor in cursors:
+            cursor.close()
+        return results
+
     def executemany(self, stmt, params, translate=True):
         """Execute a sequence of statements."""
         self.pausepipeline()
